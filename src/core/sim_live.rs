@@ -133,7 +133,7 @@ pub fn spawn(
 
     thread::spawn(move || {
         let mut vm = crate::core::runner::build_vm(&device);
-        if ik8bvm::hw::load_hex(&mut vm, &hex_path.to_string_lossy()).is_err() {
+        if crate::core::runner::load_image(&mut vm, &hex_path).is_err() {
             let _ = snap_tx.send(LiveSnapshot {
                 running: false,
                 halt_reason: Some("failed to load HEX into the simulator".to_string()),
