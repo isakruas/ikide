@@ -179,6 +179,18 @@ pub fn build_vm(device: &str) -> AvrVm {
     }
 }
 
+/// Load a flash image into `vm` and, when the build produced one, the EEPROM
+/// image next to it (`<stem>.eep`, see [`analysis::eep_path`]), so `eeprom`
+/// variables start with their declared initial values as on a programmed chip.
+pub fn load_image(vm: &mut AvrVm, hex: &std::path::Path) -> std::io::Result<()> {
+    ik8bvm::hw::load_hex(vm, &hex.to_string_lossy())?;
+    let eep = analysis::eep_path(hex);
+    if eep.is_file() {
+        ik8bvm::hw::load_eeprom_hex(vm, &eep.to_string_lossy())?;
+    }
+    Ok(())
+}
+
 /// Render a register/flag/state dump as text (the same view the CLI printed
 /// with `-d`, kept in-process so it lands in the IDE log).
 fn format_dump(vm: &AvrVm) -> String {
@@ -218,13 +230,16 @@ pub fn spawn_compile(workspace_dir: Option<PathBuf>, selected_file: Option<PathB
             let out_hex = out_hex_path(&workspace_dir, &path);
             analysis::sync_std_imports(&content);
             match analysis::compile(&content) {
-                Ok(artifact) => match std::fs::write(&out_hex, &artifact.hex) {
-                    Ok(_) => {
+                Ok(artifact) => match analysis::write_image(&out_hex, &artifact) {
+                    Ok(eep) => {
                         for w in &artifact.warnings {
                             let loc = if w.line > 0 { format!("line {}: ", w.line) } else { String::new() };
                             let _ = tx.send(TaskMsg::Compile(format!("Warning — {}{}\n", loc, w.message)));
                         }
                         let _ = tx.send(TaskMsg::Compile(format!("Compilation successful. Output at {:?}\n", out_hex)));
+                        if let Some(eep) = eep {
+                            let _ = tx.send(TaskMsg::Compile(format!("EEPROM image: {:?}\n", eep)));
+                        }
                         let _ = tx.send(TaskMsg::Stats(Ok(stats_from(&artifact))));
                     }
                     Err(e) => {
@@ -282,7 +297,7 @@ pub fn spawn_simulate(workspace_dir: Option<PathBuf>, selected_file: Option<Path
                 let loc = if w.line > 0 { format!("line {}: ", w.line) } else { String::new() };
                 let _ = tx.send(TaskMsg::Vm(format!("Warning — {}{}\n", loc, w.message)));
             }
-            if let Err(e) = std::fs::write(&out_hex, &artifact.hex) {
+            if let Err(e) = analysis::write_image(&out_hex, &artifact) {
                 let _ = tx.send(TaskMsg::Vm(format!("Failed to write HEX: {}\n", e)));
                 let _ = tx.send(TaskMsg::Done);
                 return;
@@ -300,7 +315,7 @@ pub fn spawn_simulate(workspace_dir: Option<PathBuf>, selected_file: Option<Path
                 vm.device, core_name(vm.core), vm.flash_bytes, vm.sram_bytes, vm.eeprom_bytes
             )));
 
-            if let Err(e) = ik8bvm::hw::load_hex(&mut vm, &out_hex.to_string_lossy()) {
+            if let Err(e) = load_image(&mut vm, &out_hex) {
                 let _ = tx.send(TaskMsg::Vm(format!("Failed to load HEX: {}\n", e)));
                 let _ = tx.send(TaskMsg::Done);
                 return;
@@ -470,6 +485,13 @@ pub fn spawn_bootloader_upload(workspace_dir: Option<PathBuf>, selected_file: Op
             let log = move |line: String| {
                 let _ = log_tx.send(TaskMsg::Upload(format!("{}\n", line)));
             };
+            let eep = analysis::eep_path(&out_hex);
+            if eep.is_file() {
+                let _ = tx.send(TaskMsg::Upload(format!(
+                    "Note: the serial bootloader writes flash only; the EEPROM image {:?} is not programmed. Use avrdude to program it.\n",
+                    eep
+                )));
+            }
             match crate::core::bootloader::upload(&device, &port, baud, &out_hex, &log) {
                 Ok(()) => {}
                 Err(e) => {
@@ -513,6 +535,12 @@ pub fn spawn_upload(workspace_dir: Option<PathBuf>, selected_file: Option<PathBu
             }
             
             cmd.arg(format!("-Uflash:w:{}:i", out_hex.display()));
+            // Initial values of `eeprom` variables, built next to the HEX.
+            let eep = analysis::eep_path(&out_hex);
+            if eep.is_file() {
+                let _ = tx.send(TaskMsg::Upload(format!("Programming EEPROM image {:?}\n", eep)));
+                cmd.arg(format!("-Ueeprom:w:{}:i", eep.display()));
+            }
 
             match cmd.output() {
                 Ok(output) => {

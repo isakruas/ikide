@@ -146,6 +146,7 @@ pub enum ActionPopup {
 pub enum PrefSection {
     AiAssistant,
     Shortcuts,
+    Build,
     Simulation,
     Upload,
     BurnBootloader,
@@ -153,9 +154,10 @@ pub enum PrefSection {
 
 impl PrefSection {
     /// (variant, sidebar label) for every section, in display order.
-    pub const ALL: [(PrefSection, &'static str); 5] = [
+    pub const ALL: [(PrefSection, &'static str); 6] = [
         (PrefSection::AiAssistant, "AI Assistant"),
         (PrefSection::Shortcuts, "Shortcuts"),
+        (PrefSection::Build, "Build"),
         (PrefSection::Simulation, "Simulation"),
         (PrefSection::Upload, "Upload"),
         (PrefSection::BurnBootloader, "Burn Bootloader"),
@@ -220,6 +222,9 @@ pub struct IkIdeApp {
     /// Program image (flash bytes) and target loaded into the debugger, kept so
     /// Reset can rebuild the VM without recompiling.
     pub debug_flash: Vec<u8>,
+    /// EEPROM contents loaded with `debug_flash` (the program's `eeprom`
+    /// initializers, or the `.eep` image next to a debugged `.hex`).
+    pub debug_eeprom: Vec<u8>,
     pub debug_device: String,
     pub debug_executed: u64,
     pub debug_status: String,
@@ -326,6 +331,8 @@ pub struct IkIdeApp {
     pub sim_dump_regs: bool,
     pub sim_peek_addr: String,
     pub sim_peek_len: u32,
+    /// Compiler optimization level (`-O0`..`-O3`) used by every in-process build.
+    pub opt_level: u8,
     /// Structured snapshot from the most recent simulation run.
     pub vm_result: Option<crate::core::runner::VmResult>,
 
@@ -461,6 +468,7 @@ impl Default for IkIdeApp {
             show_debugger: false,
             debug_vm: None,
             debug_flash: Vec::new(),
+            debug_eeprom: Vec::new(),
             debug_device: "atmega328p".to_string(),
             debug_executed: 0,
             debug_status: String::new(),
@@ -540,6 +548,10 @@ impl Default for IkIdeApp {
             sim_dump_regs: settings.sim_dump_regs,
             sim_peek_addr: settings.sim_peek_addr.clone(),
             sim_peek_len: settings.sim_peek_len,
+            opt_level: {
+                crate::core::analysis::set_opt_level(settings.opt_level);
+                settings.opt_level.min(3)
+            },
             vm_result: None,
             use_bootloader: settings.use_bootloader,
             avrdude_path: settings.avrdude_path.clone(),
@@ -845,6 +857,27 @@ impl IkIdeApp {
         }
     }
 
+    /// Preferences → Build: compiler options applied to every in-process build
+    /// (Compile, Simulate, Breadboard, Debugger, tests, live diagnostics).
+    fn render_pref_build(&mut self, ui: &mut egui::Ui) {
+        egui::Grid::new("build_grid").num_columns(2).spacing([10.0, 10.0]).show(ui, |ui| {
+            ui.label("Optimization Level:");
+            let before = self.opt_level;
+            egui::ComboBox::from_id_salt("opt_level")
+                .selected_text(format!("-O{}", self.opt_level))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.opt_level, 0, "-O0  no optimization");
+                    ui.selectable_value(&mut self.opt_level, 1, "-O1");
+                    ui.selectable_value(&mut self.opt_level, 2, "-O2  default");
+                    ui.selectable_value(&mut self.opt_level, 3, "-O3  favours speed over size");
+                });
+            if self.opt_level != before {
+                crate::core::analysis::set_opt_level(self.opt_level);
+            }
+            ui.end_row();
+        });
+    }
+
     /// Preferences → Simulation: ik8bvm run options.
     fn render_pref_simulation(&mut self, ui: &mut egui::Ui) {
         egui::Grid::new("sim_grid").num_columns(2).spacing([10.0, 10.0]).show(ui, |ui| {
@@ -1050,6 +1083,7 @@ impl IkIdeApp {
             sim_dump_regs: self.sim_dump_regs,
             sim_peek_addr: self.sim_peek_addr.clone(),
             sim_peek_len: self.sim_peek_len,
+            opt_level: self.opt_level,
             use_bootloader: self.use_bootloader,
             avrdude_path: self.avrdude_path.clone(),
             avrdude_programmer: self.avrdude_programmer.clone(),
@@ -1111,21 +1145,36 @@ impl IkIdeApp {
         let tab = &self.open_tabs[idx];
         let source_path = tab.path.clone();
         let is_hex = tab.path.extension().map_or(false, |e| e.eq_ignore_ascii_case("hex"));
-        let (hex_text, device) = if is_hex {
-            (tab.content.clone(), self.debug_device.clone())
+        let (hex_text, device, eeprom) = if is_hex {
+            // Bytes the image does not cover stay erased (0xFF), as on the part.
+            let eep = crate::core::analysis::eep_path(&tab.path);
+            let mut eeprom: Vec<u8> = Vec::new();
+            if eep.is_file() {
+                let recs = ik8bvm::hw::read_ihex(&eep.to_string_lossy())
+                    .map_err(|e| format!("Failed to read {:?}: {}", eep, e))?;
+                for (a, b) in recs {
+                    let a = a as usize;
+                    if eeprom.len() <= a {
+                        eeprom.resize(a + 1, 0xFF);
+                    }
+                    eeprom[a] = b;
+                }
+            }
+            (tab.content.clone(), self.debug_device.clone(), eeprom)
         } else {
             crate::core::analysis::sync_std_imports(&tab.content);
             let artifact = crate::core::analysis::compile(&tab.content).map_err(|d| {
                 let loc = if d.line > 0 { format!("line {}: ", d.line) } else { String::new() };
                 format!("Compilation failed — {}{}", loc, d.message)
             })?;
-            (artifact.hex, artifact.device)
+            (artifact.hex, artifact.device, artifact.eeprom)
         };
         let flash = ik8bvm::disasm::parse_ihex(&hex_text);
         if flash.is_empty() {
             return Err("Empty program — nothing to debug.".to_string());
         }
         self.debug_flash = flash;
+        self.debug_eeprom = eeprom;
         self.debug_device = device;
         self.debug_source_path = Some(source_path);
         self.debug_build_vm();
@@ -1167,6 +1216,8 @@ impl IkIdeApp {
         let mut vm = crate::core::runner::build_vm(&self.debug_device);
         let n = self.debug_flash.len().min(vm.flash.len());
         vm.flash[..n].copy_from_slice(&self.debug_flash[..n]);
+        let n = self.debug_eeprom.len().min(vm.eeprom.len());
+        vm.eeprom[..n].copy_from_slice(&self.debug_eeprom[..n]);
         vm.reset();
         self.debug_executed = 0;
         self.debug_status = "ready".to_string();
@@ -1345,7 +1396,7 @@ impl IkIdeApp {
         let device = artifact.device.clone();
         // Write the HEX to a temp file the live engine loads into the core.
         let hex_path = std::env::temp_dir().join("ikide_breadboard.hex");
-        if let Err(e) = std::fs::write(&hex_path, &artifact.hex) {
+        if let Err(e) = analysis::write_image(&hex_path, &artifact) {
             self.live_status = format!("Failed to stage HEX: {}", e);
             return;
         }
@@ -2721,6 +2772,7 @@ impl eframe::App for IkIdeApp {
                                     match self.pref_section {
                                         PrefSection::AiAssistant => self.render_pref_ai(ui),
                                         PrefSection::Shortcuts => self.render_pref_shortcuts(ui),
+                                        PrefSection::Build => self.render_pref_build(ui),
                                         PrefSection::Simulation => self.render_pref_simulation(ui),
                                         PrefSection::Upload => self.render_pref_upload(ui),
                                         PrefSection::BurnBootloader => self.render_pref_burn(ui),

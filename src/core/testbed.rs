@@ -159,7 +159,7 @@ impl Bench {
     fn load_program(&mut self, hex_file: &str) -> Result<(), String> {
         let mut vm = build_vm(&self.target);
         vm.capture_io = true;
-        ik8bvm::hw::load_hex(&mut vm, hex_file).map_err(|e| e.to_string())?;
+        crate::core::runner::load_image(&mut vm, std::path::Path::new(hex_file)).map_err(|e| e.to_string())?;
         self.vm = vm;
         self.clear_io();
         self.executed = 0;
@@ -174,25 +174,9 @@ impl Bench {
         let path = self.resolve(rel);
         let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", rel, e))?;
         analysis::sync_std_imports(&src);
-        // Local `import foo` resolves relative to the current directory, so for a
-        // multi-file program compile from the source file's own directory (then
-        // restore), letting sibling modules be found. The chdir is process-global,
-        // so serialize it behind a lock to stay correct under concurrent builds.
-        static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let compiled = {
-            let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_cwd = std::env::current_dir().ok();
-            if let Some(dir) = path.parent() {
-                if dir.as_os_str().len() > 0 {
-                    let _ = std::env::set_current_dir(dir);
-                }
-            }
-            let r = analysis::compile(&src);
-            if let Some(p) = prev_cwd {
-                let _ = std::env::set_current_dir(p);
-            }
-            r
-        };
+        // Local `import foo` resolves relative to the source file's own
+        // directory (see `analysis::compile_in`), so sibling modules are found.
+        let compiled = analysis::compile_in(path.parent(), &src);
         let artifact = compiled.map_err(|d| {
             let loc = if d.line > 0 { format!("line {}: ", d.line) } else { String::new() };
             format!("compiling {}: {}{}", rel, loc, d.message)
@@ -200,7 +184,7 @@ impl Bench {
         self.target = artifact.device.clone();
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("test");
         let hexf = std::env::temp_dir().join(format!("ikide_test_{}.hex", stem));
-        std::fs::write(&hexf, &artifact.hex).map_err(|e| format!("writing hex: {}", e))?;
+        analysis::write_image(&hexf, &artifact).map_err(|e| format!("writing hex: {}", e))?;
         self.load_program(&hexf.to_string_lossy())
     }
 
@@ -820,7 +804,7 @@ mod tests {
     #[test]
     #[ignore]
     fn all_example_suites_pass() {
-        let root = PathBuf::from("assets/examples");
+        let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/examples"));
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root).unwrap().flatten()
             .map(|e| e.path()).filter(|p| p.join("tests").is_dir()).collect();
         dirs.sort();
@@ -846,9 +830,11 @@ mod tests {
         let dir = std::env::temp_dir().join("ikide_cancel");
         std::fs::create_dir_all(&dir).unwrap();
         // A non-halting loop so the core stays `running` and would otherwise
-        // execute the full budget below.
+        // execute the full budget below. The counter is stored to an I/O
+        // register each pass: a loop without observable effects is reduced by
+        // the optimizer to a self-jump, which the simulator treats as a halt.
         std::fs::write(dir.join("p.ik"),
-            "target atmega328p\n@main {\n    ram mut $x: u8 = 0\n    loop * {\n        $x + 1 -> $x\n    }\n}\n").unwrap();
+            "target atmega328p\nconst %GPIOR0: u8 = 0x003E\n@main {\n    ram mut $x: u8 = 0\n    loop * {\n        $x + 1 -> $x\n        $x -> %GPIOR0\n    }\n}\n").unwrap();
         let mut b = Bench::new(Some(dir), "atmega328p".to_string());
         b.build("p.ik").expect("compile");
 

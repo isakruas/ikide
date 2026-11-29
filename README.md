@@ -64,6 +64,7 @@ The same suite runs headless from the command line — useful for CI:
 ikide test                 # run ./tests/*.rhai
 ikide test path/to/project # run a specific workspace's tests/*.rhai
 ikide test --mcu atmega32  # target device for load_hex tests (default: atmega328p)
+ikide test -O3             # compile build(...) programs at -O3 (default: -O2)
 ```
 
 `ikide test` prints the same PASS/FAIL report and exits non-zero on any failure.

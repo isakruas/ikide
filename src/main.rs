@@ -46,7 +46,8 @@ fn print_help(program: &str) {
     println!();
     println!("Build options (build, run):");
     println!("  -o <out.hex>           Output Intel HEX path (default: out.hex)");
-    println!("  --emit <hex|ir>        Output kind: hex (default) or SSA ir");
+    println!("  -O0 | -O1 | -O2 | -O3  Optimization level (default: -O2; -O3 favours speed over size)");
+    println!("  --emit <hex|ir|asm>    Output kind: hex (default), SSA ir or AVR asm");
     println!("  --report               Print a memory-usage report (SRAM_BYTES=<n> first)");
     println!();
     println!("Simulation options (run, sim):");
@@ -57,13 +58,17 @@ fn print_help(program: &str) {
     println!("  --irq <V>              Raise interrupt vector V at startup");
     println!("  --irq-at <V:STEP>      Raise vector V once at instruction STEP");
     println!("  --irq-every <V:N>      Raise vector V every N instructions");
-    println!("  --peek <addr>          Print data memory at <addr> on exit (hex or decimal)");
-    println!("  --peek-len <N>         Number of bytes for --peek (default: 1)");
+    println!("  --peek <addr>          Print data memory at <addr> on exit (hex or decimal; repeatable)");
+    println!("  --peek-len <N>         Number of bytes for each --peek (default: 1)");
+    println!("  --poke <addr=val>      Preset a data-memory byte before running (sim only; repeatable)");
+    println!("  --eeprom <file.eep>    Load an EEPROM image before running (sim only; run and");
+    println!("                         build+sim load the .eep written next to the HEX)");
     println!();
     println!("Test options:");
     println!("  --mcu <device>         Target device for prebuilt-image tests");
     println!("                         (default: atmega328p; build(...) tests infer it");
     println!("                         from the source's `target` declaration)");
+    println!("  -O0 | -O1 | -O2 | -O3  Optimization level for build(...) (default: -O2)");
     println!();
     println!("The test runner discovers `<workspace>/tests/*.rhai` (default workspace:");
     println!("the current directory), runs each against a fresh bench, prints a PASS/FAIL");
@@ -99,6 +104,9 @@ fn run_tests(rest: &[String], program: &str) -> ! {
                         process::exit(1);
                     }
                 }
+            }
+            "-O0" | "-O1" | "-O2" | "-O3" => {
+                ikide::core::analysis::set_opt_level(rest[i].as_bytes()[2] - b'0');
             }
             opt if opt.starts_with('-') => {
                 eprintln!("Unknown test option: {}", opt);

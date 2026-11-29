@@ -851,18 +851,15 @@ mod tests {
     #[test]
     fn all_examples_compile() {
         let mut checked = 0;
-        let original_dir = std::env::current_dir().expect("get current dir");
-        for entry in std::fs::read_dir("assets/examples").expect("examples dir") {
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/examples")).expect("examples dir") {
             let path = entry.expect("entry").path();
             let main = path.join("main.ik");
             if !main.is_file() {
                 continue;
             }
-            std::env::set_current_dir(&path).expect("set current dir");
-            let src = std::fs::read_to_string("main.ik").expect("read main.ik");
+            let src = std::fs::read_to_string(&main).expect("read main.ik");
             crate::core::analysis::sync_std_imports(&src);
-            let res = crate::core::analysis::compile(&src);
-            std::env::set_current_dir(&original_dir).expect("restore current dir");
+            let res = crate::core::analysis::compile_in(Some(&path), &src);
             res.unwrap_or_else(|e| panic!("{:?} failed to compile: {}", main, e.message));
             checked += 1;
         }
@@ -877,7 +874,7 @@ mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "slow full render; run with --release -- --ignored")]
     fn st7789_font_example_renders_text() {
-        let src = std::fs::read_to_string("assets/examples/breadboard_st7789_font/main.ik").unwrap();
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/examples/breadboard_st7789_font/main.ik")).unwrap();
         crate::core::analysis::sync_std_imports(&src);
         let art = crate::core::analysis::compile(&src).expect("example compiles");
 

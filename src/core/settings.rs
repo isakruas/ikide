@@ -35,6 +35,10 @@ pub struct Settings {
     pub sim_peek_addr: String,
     pub sim_peek_len: u32,
 
+    /// Compiler optimization level, 0..=3 (`-O0`..`-O3`); 2 is the compiler's
+    /// default.
+    pub opt_level: u8,
+
     // Upload method: bootloader (default) vs avrdude.
     pub use_bootloader: bool,
 
@@ -127,6 +131,7 @@ impl Default for Settings {
             sim_dump_regs: true,
             sim_peek_addr: String::new(),
             sim_peek_len: 1,
+            opt_level: 2,
             use_bootloader: true,
             avrdude_path: "avrdude".to_string(),
             avrdude_programmer: "usbasp".to_string(),

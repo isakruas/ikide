@@ -330,7 +330,7 @@ impl CompletionItem {
 
 const KEYWORDS: &[&str] = &[
     "target", "import", "const", "mut", "imut", "ram", "eeprom", "flash", "return", "loop",
-    "switch", "ptr", "str", "fn", "isr", "break", "continue",
+    "switch", "ptr", "str", "fn", "isr", "boot",
 ];
 const TYPES: &[&str] = &["u8", "u16", "i8", "i16", "bool", "char", "r8", "r16", "void"];
 const STD_MODULES: &[&str] = &[
@@ -354,6 +354,7 @@ const INTRINSICS: &[(&str, &str)] = &[
     ("@mul", "@mul($rd, $rr) — hardware MUL (not on AVRrc)"),
     ("@goto", "@goto($word_addr) — absolute JMP to a flash word address"),
     ("@spm", "@spm($spmcsr, $cmd, $zaddr, $word) — store-program-memory"),
+    ("@swtch", "@swtch($old_sp_ptr, $new_sp) — context switch: save SP to *old_sp_ptr, resume new_sp (interrupts off)"),
 ];
 
 /// Produce ranked completions for `prefix` given the current buffer's index.
@@ -519,6 +520,16 @@ pub fn keyword_help(word: &str) -> Option<KeywordHelp> {
             "`const %NAME` binds a `%` name to a peripheral register's address (read/written at run time). `const NAME` (no `%`) is a plain value constant — a bit mask or command word — that folds to an immediate.",
             "const %PORTB: u16 = 0x0025\nconst LED_PIN: u8 = 0x20",
         ),
+        "boot" => card(
+            "boot — place the program in the boot section",
+            "`boot <addr>` locates the whole program at that flash byte address (the start of the Boot Loader Section), so it can run as a bootloader and execute SPM. The address must be even and inside the part's flash. One per program, at top level.",
+            "target atmega328p\nboot 0x7000",
+        ),
+        "fn" => card(
+            "fn — function-pointer type",
+            "The type of a variable that holds a function's address: `fn(params) -> ret`. Assign `&@name`; call through it with `@$var(args)`, or through an array element with `@$table[i](args)`.",
+            "ram mut $handler: fn(u8) -> u8 = &@default_handler\n@$handler(3) -> $r",
+        ),
         "isr" => card(
             "isr — interrupt service routine",
             "A handler bound to a hardware interrupt vector. It takes no parameters and returns nothing; the backend emits the vector jump and context save/restore.",
@@ -527,12 +538,12 @@ pub fn keyword_help(word: &str) -> Option<KeywordHelp> {
         // --- Storage spaces -------------------------------------------------
         "ram" => card(
             "ram — SRAM storage",
-            "Storage space for mutable runtime data. Lost on reset.",
+            "SRAM storage for runtime data, lost on reset. Declared inside a function (a local) or at file scope (one static object shared by every function and ISR; its initializer must be a compile-time constant).",
             "ram mut $i: u8 = 0",
         ),
         "eeprom" => card(
             "eeprom — EEPROM storage",
-            "Non-volatile storage that persists across resets. Slower to write.",
+            "On-chip EEPROM: persists across resets, slower to write. Each access is an EEPROM read or write; the initializer is the programmed value (the `.eep` image built next to the HEX), so re-running the declaration keeps the stored value. Declared inside a function only (file-scope EEPROM variables are not supported).",
             "eeprom mut $boot_count: u16 = 0",
         ),
         "flash" => card(
@@ -577,16 +588,6 @@ pub fn keyword_help(word: &str) -> Option<KeywordHelp> {
             "return — exit a function",
             "Leaves the current function. In a typed function it carries a value; in a `void` function it stands alone.",
             "@square($x: u16) -> u16 {\n    return $x * $x\n}",
-        ),
-        "break" => card(
-            "break — leave the loop",
-            "Exits the nearest enclosing loop immediately.",
-            "loop * {\n    ? $done { break }\n}",
-        ),
-        "continue" => card(
-            "continue — next iteration",
-            "Skips the rest of the body and continues the nearest enclosing loop.",
-            "loop 0..10 -> $i {\n    ? $i & 1 { continue }\n    @even($i)\n}",
         ),
         // --- Primitive types ------------------------------------------------
         "u8" => card("u8 — unsigned 8-bit", "Integer 0..255, one byte.", "ram mut $n: u8 = 0"),
@@ -868,6 +869,49 @@ pub struct BuildArtifact {
     /// Non-fatal compiler diagnostics (Warning severity), e.g. implicit
     /// narrowing assignments, already located on their source lines.
     pub warnings: Vec<Diagnostic>,
+    /// Initial contents of the on-chip EEPROM from `eeprom` variable
+    /// initializers, starting at EEPROM address 0. Empty when the program
+    /// declares no initialized EEPROM data (no `.eep` image is produced).
+    pub eeprom: Vec<u8>,
+}
+
+/// Optimization level of the in-process compiler, `0..=3` (`-O0`..`-O3`).
+/// The compiler keeps it in a process-wide setting; the IDE sets it from its
+/// preferences before builds. Values above 3 are clamped to 3.
+pub fn set_opt_level(level: u8) {
+    ik8b::codegen::mid::OPT_LEVEL.store(level.min(3), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The compiler's current optimization level.
+pub fn opt_level() -> u8 {
+    ik8b::codegen::mid::OPT_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Path of the EEPROM image that accompanies `hex`: `<stem>.eep` next to it,
+/// the same name the ik8b CLI uses.
+pub fn eep_path(hex: &std::path::Path) -> std::path::PathBuf {
+    hex.with_extension("eep")
+}
+
+/// Write a build's outputs: the flash image to `hex` and, when the program has
+/// initialized EEPROM data, the EEPROM image (Intel HEX) to `eep_path(hex)`.
+/// A stale `.eep` from an earlier build is removed when there is none now, so a
+/// loader never pairs a new flash image with old EEPROM contents. Returns the
+/// `.eep` path when one was written.
+pub fn write_image(hex: &std::path::Path, artifact: &BuildArtifact) -> std::io::Result<Option<std::path::PathBuf>> {
+    std::fs::write(hex, &artifact.hex)?;
+    let eep = eep_path(hex);
+    if artifact.eeprom.is_empty() {
+        match std::fs::remove_file(&eep) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(None)
+    } else {
+        std::fs::write(&eep, ik8b::codegen::generate_intel_hex_bytes(&artifact.eeprom))?;
+        Ok(Some(eep))
+    }
 }
 
 /// Compile `src` to Intel HEX entirely in-process, running the compiler's own
@@ -934,6 +978,23 @@ pub fn compile(src: &str) -> Result<BuildArtifact, Diagnostic> {
         (opcodes, hex)
     };
 
+    // An image that does not fit the part's flash cannot be programmed (and on
+    // parts up to 8 KB, wrapping RJMP/RCALL offsets would hide the overflow).
+    let boot_origin_bytes = parser.boot_origin.unwrap_or(0);
+    let prog_bytes = opcodes.len() as u32 * 2;
+    if device.flash_size > 0 && boot_origin_bytes + prog_bytes > device.flash_size {
+        return Err(diag_from_src(
+            src,
+            &format!(
+                "Memory Error: the program needs {} bytes of flash{}; '{}' has {} bytes",
+                prog_bytes,
+                if boot_origin_bytes > 0 { format!(" from 0x{:X}", boot_origin_bytes) } else { String::new() },
+                device.name,
+                device.flash_size
+            ),
+        ));
+    }
+
     Ok(BuildArtifact {
         hex,
         device: device.name.to_string(),
@@ -952,7 +1013,29 @@ pub fn compile(src: &str) -> Result<BuildArtifact, Diagnostic> {
             .iter()
             .map(|w| warning_from_src(src, w))
             .collect(),
+        eeprom: cg.eeprom_image.clone(),
     })
+}
+
+/// `compile` with local `import foo` resolved from `dir`. The compiler resolves
+/// local imports against the process's current directory, which is
+/// process-global: every caller that changes it goes through this one lock,
+/// so concurrent builds (test runner threads, unit tests) cannot observe each
+/// other's directory.
+pub fn compile_in(dir: Option<&Path>, src: &str) -> Result<BuildArtifact, Diagnostic> {
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_cwd = std::env::current_dir().ok();
+    if let Some(d) = dir {
+        if !d.as_os_str().is_empty() {
+            let _ = std::env::set_current_dir(d);
+        }
+    }
+    let r = compile(src);
+    if let Some(p) = prev_cwd {
+        let _ = std::env::set_current_dir(p);
+    }
+    r
 }
 
 /// Translate a raw compiler message into a clear, friendly one.
@@ -1173,12 +1256,13 @@ pub fn friendly(raw: &str) -> String {
     if has("Unexpected token in expression") {
         return "Unexpected token in this expression — check the operators and operands.".into();
     }
-    if has("Expected token") {
-        // "Expected token <A>, got <B> at line N"
-        let body = m.split("Expected token").nth(1).unwrap_or("");
-        let expected = body.split(", got").next().map(str::trim).unwrap_or("");
-        let got = body.split(", got").nth(1)
-            .and_then(|s| s.split("at line").next())
+    if has("Expected ") && has(", got ") {
+        // The parser's token mismatch: "Expected <A>, got <B> at line N", each
+        // side a token description such as `'}'`, `keyword 'loop'` or `number 5`.
+        let body = m.rsplit("Expected ").next().unwrap_or("");
+        let expected = body.split(", got ").next().map(str::trim).unwrap_or("");
+        let got = body.split(", got ").nth(1)
+            .and_then(|s| s.split(" at line").next())
             .map(str::trim)
             .unwrap_or("");
         let exp = prettify_token(expected);
@@ -1236,6 +1320,20 @@ fn first_quoted_nth(s: &str, n: usize) -> Option<String> {
 /// Turn a `TokenKind` debug string into the symbol/word a developer recognises.
 fn prettify_token(s: &str) -> String {
     let s = s.trim();
+    // Token descriptions from the parser (`TokenKind::describe`).
+    for tag in ["keyword ", "type ", "identifier ", ""] {
+        if let Some(rest) = s.strip_prefix(tag) {
+            if rest.len() >= 2 && rest.starts_with('\'') && rest.ends_with('\'') {
+                return rest[1..rest.len() - 1].to_string();
+            }
+        }
+    }
+    if let Some(rest) = s.strip_prefix("number ") {
+        return rest.to_string();
+    }
+    if s.starts_with("string \"") {
+        return s["string ".len()..].to_string();
+    }
     for tag in ["Symbol(\"", "Keyword(\"", "Type(\"", "Identifier(\"", "Str(\"", "CompoundArrow(\""] {
         if let Some(rest) = s.strip_prefix(tag) {
             if let Some(end) = rest.find('"') {
@@ -1682,5 +1780,42 @@ mod diagnostics_tests {
         let diags = check(src);
         assert_eq!(diags.len(), 1, "{:?}", diags);
         assert!(diags[0].message.contains("take its address"), "{}", diags[0].message);
+    }
+}
+
+#[cfg(test)]
+mod friendly_tests {
+    use super::*;
+
+    #[test]
+    fn token_mismatch_names_both_tokens() {
+        // A real parser error from the linked compiler, not a hand-written string.
+        let src = "target atmega328p\n@main {\n    loop 0..3 $i {\n    }\n}\n";
+        let toks = ik8b::lexer::Lexer::new(src).tokenize().unwrap();
+        let raw = ik8b::parser::Parser::new(toks).parse().unwrap_err();
+        assert!(raw.contains(", got "), "parser message changed: {}", raw);
+        assert_eq!(friendly(&raw), "Expected `->` here, but found `$i`.");
+    }
+
+    #[test]
+    fn token_descriptions_are_unwrapped() {
+        assert_eq!(prettify_token("keyword 'loop'"), "loop");
+        assert_eq!(prettify_token("identifier '$x'"), "$x");
+        assert_eq!(prettify_token("type 'u8'"), "u8");
+        assert_eq!(prettify_token("number 5"), "5");
+        assert_eq!(prettify_token("'->'"), "->");
+    }
+
+    #[test]
+    fn keyword_completion_lists_only_compiler_keywords() {
+        // Every completion keyword must lex as a keyword in the linked compiler.
+        for k in KEYWORDS {
+            let toks = ik8b::lexer::Lexer::new(k).tokenize().unwrap();
+            assert!(
+                matches!(toks.first().map(|t| &t.kind), Some(ik8b::lexer::TokenKind::Keyword(_))),
+                "`{}` is not a compiler keyword",
+                k
+            );
+        }
     }
 }
