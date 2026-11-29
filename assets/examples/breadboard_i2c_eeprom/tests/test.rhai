@@ -13,3 +13,8 @@ check("write control byte 0xA0 (0x50<<1)", 0xA0 in bus);
 check("register pointer 0x10", 0x10 in bus);
 check("data byte 0xAB written", 0xAB in bus);
 check("read control byte 0xA1 after repeated start", 0xA1 in bus);
+
+// The model NACKs its address during the write cycle, so the program must
+// have polled SLA+W (0xA0) more than once before it could set the pointer.
+check("waited for the write cycle by ACK polling", bus.filter(|b| b == 0xA0).len() > 2);
+check("no ACK timeout", !uart_text().contains("no ack"));

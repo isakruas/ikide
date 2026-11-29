@@ -47,6 +47,7 @@ fn print_help(program: &str) {
     println!("Build options (build, run):");
     println!("  -o <out.hex>           Output Intel HEX path (default: out.hex)");
     println!("  -O0 | -O1 | -O2 | -O3  Optimization level (default: -O2; -O3 favours speed over size)");
+    println!("  -Os                    Optimize for size (also used when a build does not fit)");
     println!("  --emit <hex|ir|asm>    Output kind: hex (default), SSA ir or AVR asm");
     println!("  --report               Print a memory-usage report (SRAM_BYTES=<n> first)");
     println!();
@@ -69,6 +70,7 @@ fn print_help(program: &str) {
     println!("                         (default: atmega328p; build(...) tests infer it");
     println!("                         from the source's `target` declaration)");
     println!("  -O0 | -O1 | -O2 | -O3  Optimization level for build(...) (default: -O2)");
+    println!("  -Os                    Optimize build(...) for size");
     println!();
     println!("The test runner discovers `<workspace>/tests/*.rhai` (default workspace:");
     println!("the current directory), runs each against a fresh bench, prints a PASS/FAIL");
@@ -107,6 +109,10 @@ fn run_tests(rest: &[String], program: &str) -> ! {
             }
             "-O0" | "-O1" | "-O2" | "-O3" => {
                 ikide::core::analysis::set_opt_level(rest[i].as_bytes()[2] - b'0');
+            }
+            "-Os" => {
+                ikide::core::analysis::set_opt_level(2);
+                ik8b::codegen::mid::SIZE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             opt if opt.starts_with('-') => {
                 eprintln!("Unknown test option: {}", opt);

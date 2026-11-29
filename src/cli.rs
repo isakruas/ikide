@@ -116,6 +116,10 @@ fn parse_compile_args(args: &[String], start: usize) -> Result<CompileOpts, Stri
             "-O0" | "-O1" | "-O2" | "-O3" => {
                 crate::core::analysis::set_opt_level(args[idx].as_bytes()[2] - b'0');
             }
+            "-Os" => {
+                crate::core::analysis::set_opt_level(2);
+                ik8b::codegen::mid::SIZE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             "--emit" => {
                 idx += 1;
                 emit = match args.get(idx).map(String::as_str) {

@@ -942,47 +942,72 @@ pub fn compile(src: &str) -> Result<BuildArtifact, Diagnostic> {
         }
     };
 
-    let mut cg = ik8b::codegen::CodeGenerator::new();
-    cg.target_core = device.core;
-    cg.set_sram_start(device.sram_start);
-    cg.set_device_name(device.name);
+    let build_once = || -> Result<(ik8b::codegen::CodeGenerator, Vec<u16>, String), Diagnostic> {
+        let mut cg = ik8b::codegen::CodeGenerator::new();
+        cg.target_core = device.core;
+        cg.set_sram_start(device.sram_start);
+        cg.set_device_name(device.name);
 
-    let insts = cg
-        .compile(&ast)
-        .map_err(|e| diag_from_src(src, &format!("Compilation Error: {}", e)))?;
+        let insts = cg
+            .compile(&ast)
+            .map_err(|e| diag_from_src(src, &format!("Compilation Error: {}", e)))?;
 
-    // A `boot <addr>` program is located at the Boot Loader Section start so it
-    // can run as a bootloader (and legally execute SPM); everything else at 0.
-    let (opcodes, hex) = if let Some(byte_base) = parser.boot_origin {
-        if byte_base % 2 != 0 || byte_base >= device.flash_size {
-            return Err(diag_from_src(
-                src,
-                &format!(
-                    "Device Error: boot address 0x{:X} must be even and within {}'s {} KB flash.",
-                    byte_base, device.name, device.flash_size / 1024
-                ),
-            ));
-        }
-        let opcodes = ik8b::codegen::resolve_labels_for(
-            &insts,
-            (byte_base / 2) as i64,
-            device.flash_size / 2,
-        )
-        .map_err(|e| diag_from_src(src, &format!("Assembly Error: {}", e)))?;
-        let hex = ik8b::codegen::generate_intel_hex_at(&opcodes, byte_base);
-        (opcodes, hex)
-    } else {
-        let opcodes = ik8b::codegen::resolve_labels_for(&insts, 0, device.flash_size / 2)
+        // A `boot <addr>` program is located at the Boot Loader Section start so it
+        // can run as a bootloader (and legally execute SPM); everything else at 0.
+        if let Some(byte_base) = parser.boot_origin {
+            if byte_base % 2 != 0 || byte_base >= device.flash_size {
+                return Err(diag_from_src(
+                    src,
+                    &format!(
+                        "Device Error: boot address 0x{:X} must be even and within {}'s {} KB flash.",
+                        byte_base, device.name, device.flash_size / 1024
+                    ),
+                ));
+            }
+            let opcodes = ik8b::codegen::resolve_labels_for(
+                &insts,
+                (byte_base / 2) as i64,
+                device.flash_size / 2,
+            )
             .map_err(|e| diag_from_src(src, &format!("Assembly Error: {}", e)))?;
-        let hex = ik8b::codegen::generate_intel_hex(&opcodes);
-        (opcodes, hex)
+            let hex = ik8b::codegen::generate_intel_hex_at(&opcodes, byte_base);
+            Ok((cg, opcodes, hex))
+        } else {
+            let opcodes = ik8b::codegen::resolve_labels_for(&insts, 0, device.flash_size / 2)
+                .map_err(|e| diag_from_src(src, &format!("Assembly Error: {}", e)))?;
+            let hex = ik8b::codegen::generate_intel_hex(&opcodes);
+            Ok((cg, opcodes, hex))
+        }
     };
 
     // An image that does not fit the part's flash cannot be programmed (and on
     // parts up to 8 KB, wrapping RJMP/RCALL offsets would hide the overflow).
     let boot_origin_bytes = parser.boot_origin.unwrap_or(0);
+    let fits = |opcodes: &Vec<u16>| {
+        device.flash_size == 0 || boot_origin_bytes + opcodes.len() as u32 * 2 <= device.flash_size
+    };
+    let (mut cg, mut opcodes, mut hex) = build_once()?;
+    let mut size_note: Option<String> = None;
+    // A build that does not fit is retried in the compiler's size mode (-O2
+    // without path threading, unrolling and the larger inliner), as the CLI does.
+    if !fits(&opcodes) && !ik8b::codegen::mid::size_mode() {
+        let speed_bytes = opcodes.len() as u32 * 2;
+        ik8b::codegen::mid::SIZE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let retry = build_once();
+        ik8b::codegen::mid::SIZE_MODE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (c2, o2, h2) = retry?;
+        if fits(&o2) {
+            size_note = Some(format!(
+                "built for size (-Os): the speed-optimized build needs {} bytes of flash; '{}' has {} bytes",
+                speed_bytes, device.name, device.flash_size
+            ));
+        }
+        cg = c2;
+        opcodes = o2;
+        hex = h2;
+    }
     let prog_bytes = opcodes.len() as u32 * 2;
-    if device.flash_size > 0 && boot_origin_bytes + prog_bytes > device.flash_size {
+    if !fits(&opcodes) {
         return Err(diag_from_src(
             src,
             &format!(
@@ -993,6 +1018,10 @@ pub fn compile(src: &str) -> Result<BuildArtifact, Diagnostic> {
                 device.flash_size
             ),
         ));
+    }
+    let mut warnings: Vec<Diagnostic> = cg.warnings.iter().map(|w| warning_from_src(src, w)).collect();
+    if let Some(n) = size_note {
+        warnings.push(warning_from_src(src, &n));
     }
 
     Ok(BuildArtifact {
@@ -1008,11 +1037,7 @@ pub fn compile(src: &str) -> Result<BuildArtifact, Diagnostic> {
         regs_used: cg.registers_used(),
         regs_total: 32,
         spills: cg.spills(),
-        warnings: cg
-            .warnings
-            .iter()
-            .map(|w| warning_from_src(src, w))
-            .collect(),
+        warnings,
         eeprom: cg.eeprom_image.clone(),
     })
 }

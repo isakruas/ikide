@@ -77,17 +77,19 @@ it writes:
 
 | Area     | Drive (into the MCU)              | Observe (out of the MCU)                  |
 |----------|-----------------------------------|-------------------------------------------|
-| Program  | `build("p.ik")`, `load_hex("p.hex")`, `load_device("name" or "path.rhai")`, `reset()` | `running()`, `cycles()`, `executed()` |
+| Program  | `build("p.ik")`, `load_hex("p.hex")`, `load_device("name" or "path.rhai")`, `load_device(name, #{ terminal: "PA0" })` (wired), `unload_devices()`, `reset()` | `running()`, `cycles()`, `executed()` |
+| Devices (`i` = load order from 0) | `device_event(i, id, value)` (a view element; an ADC terminal such as a wiper, wired as `"ADC1"`, drives that channel), `device_drive(i, terminal, level)` (a drive pin, like a held button) | `device_value(i, key)` (any state key), `device_pin(i, terminal)` (level a watched terminal saw, -1 = none yet), `device_px(i, x, y)` (display pixel, 0xRRGGBB) |
 | Run      | `step(n)`, `step_until_uart(text, max)` | —                                   |
 | UART     | `uart_send("…")`, `uart_byte(b)`  | `uart_recv()`, `uart_text()`, `uart_clear()` |
 | SPI      | `set_spi_miso(b)` (or a device)   | `spi_mosi()`, `spi_miso_in()`             |
 | I2C/TWI  | `load_device(...)`                | `twi_data()`                              |
 | ADC      | `set_adc(ch, value)`              | `peek(addr)` of the ADC registers         |
+| Comparator | `set_ain(n, value)` (AIN0/AIN1, 0..1023) | `peek(addr)` of ACSR               |
 | GPIO     | `set_pin(addr, bit, high)`, `clear_pin(addr, bit)` | `pin(addr, bit)`, `peek(addr)` |
 | SRAM/IO  | `poke(addr, v)`, `set_reg(i, v)`  | `peek(addr)`, `reg(i)`                     |
 | EEPROM   | `eeprom_write(addr, v)`           | `eeprom_read(addr)`                        |
 | Interrupt| `irq(vector)` (raise any vector)  | auto-raised from peripheral events        |
-| Core     | —                                 | `pc()`, `sp()`, `sreg()`                   |
+| Core     | —                                 | `pc()`, `sp()`, `sreg()`, `watchdog_resets()` |
 | Assert   | `check(name, cond)`, `check_eq(name, got, want)`, `check_contains(name, hay, needle)`, `assert(cond, msg)`, `log(msg)` | |
 
 `build(...)` compiles a single ik source in-process and loads it (the target is
