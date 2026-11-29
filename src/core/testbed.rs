@@ -199,6 +199,25 @@ impl Bench {
     /// from the shipped catalog like the breadboard) or by a path to a `.rhai`
     /// file the user dropped in the workspace.
     fn load_device(&mut self, name_or_path: &str) -> Result<(), String> {
+        self.load_device_wired(name_or_path, &HashMap::new())
+    }
+
+    /// `load_device` with terminals wired to MCU pins (terminal -> pin name,
+    /// e.g. `#{ anode: "PA0" }`), overriding the script's defaults.
+    /// A view event on instance `dev`. When `id` names one of its ADC
+    /// terminals (a slider bound to a wiper), the value also drives that
+    /// ADC channel, as the breadboard does.
+    fn device_event(&mut self, dev: i64, id: &str, value: f64) {
+        let Some(bus) = self.bus.clone() else { return };
+        let mut bus = bus.lock().unwrap();
+        let dev = dev.max(0) as usize;
+        match bus.adc_channel(dev, id) {
+            Some(ch) => self.vm.adc_set(ch as usize, value.clamp(0.0, 65535.0) as u16),
+            None => bus.ui_event(dev, id, value),
+        }
+    }
+
+    fn load_device_wired(&mut self, name_or_path: &str, wiring: &HashMap<String, String>) -> Result<(), String> {
         let src = if let Some(s) = devices::builtin_device_src(name_or_path) {
             s.to_string()
         } else {
@@ -207,8 +226,7 @@ impl Bench {
                 format!("device '{}' is not a built-in name and could not be read as a file: {}", name_or_path, e)
             })?
         };
-        let wiring: HashMap<String, String> = HashMap::new();
-        let dev = ScriptedDevice::from_src(self.dev_engine.clone(), &src, &self.target, &wiring)?;
+        let dev = ScriptedDevice::from_src(self.dev_engine.clone(), &src, &self.target, wiring)?;
         if self.bus.is_none() {
             self.bus = Some(Arc::new(Mutex::new(DeviceBus::default())));
         }
@@ -350,6 +368,67 @@ fn build_engine(bench: Arc<Mutex<Bench>>) -> Engine {
     reg!("load_device", |b: Arc<Mutex<Bench>>| {
         move |path: &str| -> Result<(), Box<EvalAltResult>> { b.lock().unwrap().load_device(path).map_err(rt) }
     });
+    reg!("load_device", |b: Arc<Mutex<Bench>>| {
+        move |path: &str, pins: rhai::Map| -> Result<(), Box<EvalAltResult>> {
+            let wiring: HashMap<String, String> = pins.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            b.lock().unwrap().load_device_wired(path, &wiring).map_err(rt)
+        }
+    });
+    reg!("device_value", |b: Arc<Mutex<Bench>>| {
+        move |dev: i64, key: &str| -> Dynamic {
+            let g = b.lock().unwrap();
+            let v = g.bus.as_ref().and_then(|bus| bus.lock().unwrap().state_value(dev.max(0) as usize, key));
+            match v {
+                Some(crate::core::devices::ViewVal::Num(n)) if n.fract() == 0.0 => Dynamic::from(n as i64),
+                Some(crate::core::devices::ViewVal::Num(n)) => Dynamic::from(n),
+                Some(crate::core::devices::ViewVal::Str(s)) => Dynamic::from(s),
+                None => Dynamic::UNIT,
+            }
+        }
+    });
+    reg!("device_px", |b: Arc<Mutex<Bench>>| {
+        move |dev: i64, x: i64, y: i64| -> i64 {
+            let g = b.lock().unwrap();
+            g.bus
+                .as_ref()
+                .and_then(|bus| bus.lock().unwrap().pixel(dev.max(0) as usize, x.max(0) as usize, y.max(0) as usize))
+                .map(|p| p as i64)
+                .unwrap_or(-1)
+        }
+    });
+    reg!("device_event", |b: Arc<Mutex<Bench>>| {
+        move |dev: i64, id: &str, value: f64| b.lock().unwrap().device_event(dev, id, value)
+    });
+    reg!("device_event", |b: Arc<Mutex<Bench>>| {
+        move |dev: i64, id: &str, value: i64| b.lock().unwrap().device_event(dev, id, value as f64)
+    });
+    reg!("device_pin", |b: Arc<Mutex<Bench>>| {
+        move |dev: i64, name: &str| -> i64 {
+            let g = b.lock().unwrap();
+            g.bus
+                .as_ref()
+                .and_then(|bus| bus.lock().unwrap().pin_level(dev.max(0) as usize, name))
+                .map(|l| l as i64)
+                .unwrap_or(-1)
+        }
+    });
+    reg!("device_drive", |b: Arc<Mutex<Bench>>| {
+        move |dev: i64, name: &str, level: i64| {
+            let g = b.lock().unwrap();
+            if let Some(bus) = g.bus.as_ref() {
+                bus.lock().unwrap().drive(dev.max(0) as usize, name, level);
+            }
+        }
+    });
+    reg!("unload_devices", |b: Arc<Mutex<Bench>>| {
+        move || {
+            let mut g = b.lock().unwrap();
+            g.bus = None;
+            g.forced.clear();
+            g.vm.watch_pins.clear();
+            g.vm.responder = None;
+        }
+    });
     reg!("reset", |b: Arc<Mutex<Bench>>| {
         move || {
             let mut g = b.lock().unwrap();
@@ -389,6 +468,12 @@ fn build_engine(bench: Arc<Mutex<Bench>>) -> Engine {
     });
     reg!("set_adc", |b: Arc<Mutex<Bench>>| {
         move |ch: i64, v: i64| b.lock().unwrap().vm.adc_set(ch.max(0) as usize, v.clamp(0, 0xFFFF) as u16)
+    });
+    reg!("set_ain", |b: Arc<Mutex<Bench>>| {
+        move |n: i64, v: i64| b.lock().unwrap().vm.ain_set(n.max(0) as usize, v.clamp(0, 0x3FF) as u16)
+    });
+    reg!("watchdog_resets", |b: Arc<Mutex<Bench>>| {
+        move || b.lock().unwrap().vm.watchdog_resets as i64
     });
     reg!("set_spi_miso", |b: Arc<Mutex<Bench>>| {
         move |byte: i64| b.lock().unwrap().vm.spi_miso = byte as u8

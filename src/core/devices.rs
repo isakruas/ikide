@@ -321,6 +321,8 @@ pub struct ScriptedDevice {
     watch: Vec<(String, u32, u8)>,
     /// Drive terminals resolved to (name, PIN addr, bit, idle level).
     drive: Vec<(String, u32, u8, u8)>,
+    /// ADC terminals resolved to (name, channel), wired as "ADC<n>" or "<n>".
+    adc: Vec<(String, u8)>,
     pin_levels: HashMap<String, u8>,
     /// State keys exported to the UI (the view element ids).
     view_ids: Vec<String>,
@@ -346,7 +348,15 @@ impl ScriptedDevice {
         let board_pins = board::pins(target);
         let mut watch = Vec::new();
         let mut drive = Vec::new();
+        let mut adc = Vec::new();
         for def in &meta.pins {
+            if matches!(def.mode, PinMode::Adc) {
+                let assigned = wiring.get(&def.name).cloned().or_else(|| def.default_pin.clone());
+                if let Some(ch) = assigned.and_then(|n| n.trim_start_matches("ADC").parse::<u8>().ok()) {
+                    adc.push((def.name.clone(), ch));
+                }
+                continue;
+            }
             let assigned = wiring.get(&def.name).cloned().or_else(|| def.default_pin.clone());
             let pin = assigned.and_then(|n| board_pins.iter().find(|p| p.name == n));
             if let Some(p) = pin {
@@ -383,6 +393,7 @@ impl ScriptedDevice {
             fns,
             watch,
             drive,
+            adc,
             pin_levels: HashMap::new(),
             view_ids,
             display,
@@ -565,6 +576,54 @@ impl DeviceBus {
             d.ui_event(id, value);
         }
     }
+    /// Number of attached device instances.
+    pub fn len(&self) -> usize {
+        self.devs.len()
+    }
+    /// Any state key of instance `dev` (not only view-bound ones), for tests.
+    pub fn state_value(&self, dev: usize, key: &str) -> Option<ViewVal> {
+        let d = self.devs.get(dev)?;
+        let m = d.state.clone().try_cast::<Map>()?;
+        let v = m.get(key)?;
+        if let Ok(i) = v.as_int() {
+            Some(ViewVal::Num(i as f64))
+        } else if let Ok(f) = v.as_float() {
+            Some(ViewVal::Num(f))
+        } else if let Ok(b) = v.as_bool() {
+            Some(ViewVal::Num(if b { 1.0 } else { 0.0 }))
+        } else {
+            str_of(v).map(ViewVal::Str)
+        }
+    }
+    /// Drive terminal `name` of instance `dev` to `level`, as the board's
+    /// pin-bound button does (applied with the next `take_drives`).
+    pub fn drive(&mut self, dev: usize, name: &str, level: i64) {
+        if let Some(d) = self.devs.get_mut(dev) {
+            if let Some(mut m) = d.state.write_lock::<Map>() {
+                let mut req = m.get("drive").and_then(|x| x.clone().try_cast::<Map>()).unwrap_or_default();
+                req.insert(name.into(), level.into());
+                m.insert("drive".into(), req.into());
+            }
+        }
+    }
+    /// Level instance `dev` last saw on its watched terminal `name`.
+    /// ADC channel wired to terminal `name` of instance `dev`, if any.
+    pub fn adc_channel(&self, dev: usize, name: &str) -> Option<u8> {
+        self.devs.get(dev)?.adc.iter().find(|(n, _)| n == name).map(|(_, ch)| *ch)
+    }
+    pub fn pin_level(&self, dev: usize, name: &str) -> Option<u8> {
+        self.devs.get(dev)?.pin_levels.get(name).copied()
+    }
+    /// Pixel (0x00RRGGBB) of instance `dev`'s display, if it has one.
+    pub fn pixel(&self, dev: usize, x: usize, y: usize) -> Option<u32> {
+        let h = self.devs.get(dev)?.display.as_ref()?;
+        let fb = h.0.lock().ok()?;
+        if x < fb.w && y < fb.h {
+            Some(fb.pixels[y * fb.w + x])
+        } else {
+            None
+        }
+    }
     /// Snapshot every device's view-bound state keys: (instance, key, value).
     pub fn view_values(&self) -> Vec<(usize, String, ViewVal)> {
         let mut out = Vec::new();
@@ -594,11 +653,16 @@ impl DeviceBus {
 }
 
 impl BusResponder for DeviceBus {
+    /// Every SPI device sees the clocked byte (each decides from its own
+    /// chip-select or latch pin whether it takes part). MISO is the wired-AND
+    /// of their replies, since a device that does not drive the line returns
+    /// 0xFF.
     fn spi_transfer(&mut self, mosi: u8) -> u8 {
-        match self.devs.iter_mut().find(|d| d.bus == Bus::Spi) {
-            Some(d) => d.spi_transfer(mosi),
-            None => 0xFF,
+        let mut miso = 0xFF;
+        for d in self.devs.iter_mut().filter(|d| d.bus == Bus::Spi) {
+            miso &= d.spi_transfer(mosi);
         }
+        miso
     }
     fn i2c_start(&mut self) {
         self.active_i2c = None;
